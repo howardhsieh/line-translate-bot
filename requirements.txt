@@ -1,0 +1,4 @@
+flask==3.0.3
+gunicorn==23.0.0
+line-bot-sdk==3.14.0
+deep-translator==1.11.4
