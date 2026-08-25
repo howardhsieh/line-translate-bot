@@ -1,19 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-LINE 中文 ↔ 印尼文 雙向翻譯機器人
---------------------------------------------------
-收到中文 -> 自動翻成印尼文貼回群組
-收到印尼文 -> 自動翻成中文貼回群組
+"""LINE Chinese <-> Indonesian translation bot (Gemini edition).
 
-使用免費的 Google 翻譯（deep-translator，不需 API 金鑰）。
-適合家庭群組這種小流量使用。
+主翻譯引擎: Google Gemini AI(懂口語、懂上下文,品質好)
+備援引擎:   Google 翻譯(Gemini 額度用完或出錯時自動切換)
 """
 
 import os
 import re
 import logging
 
+import requests
 from flask import Flask, request, abort
 from deep_translator import GoogleTranslator
 
@@ -31,48 +28,81 @@ from linebot.v3.webhooks import MessageEvent, TextMessageContent
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("line-translate-bot")
 
-# 從雲端的環境變數讀取金鑰（之後在 Render 後台設定，不要寫死在程式裡）
 CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "")
 CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+
+GEMINI_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/models/"
+    + GEMINI_MODEL + ":generateContent"
+)
 
 app = Flask(__name__)
 configuration = Configuration(access_token=CHANNEL_ACCESS_TOKEN)
 handler = WebhookHandler(CHANNEL_SECRET)
 
-# 是否含有中文（CJK）字元
 CJK_PATTERN = re.compile(r"[一-鿿]")
 
 
-def has_chinese(text: str) -> bool:
+def has_chinese(text):
     return bool(CJK_PATTERN.search(text))
 
 
-def translate(text: str) -> str:
-    """
-    判斷語言並翻譯：
-      含中文字 -> 翻成印尼文
-      否則      -> 翻成中文（繁體）
-    """
+def translate_gemini(text, to_chinese):
+    if not GEMINI_API_KEY:
+        raise RuntimeError("no gemini key")
+    if to_chinese:
+        instruction = (
+            "你是家庭群組裡的翻譯。把下面這句印尼文翻成自然、口語的台灣繁體中文。"
+            "只輸出翻譯結果,不要任何解釋或標點以外的內容。"
+        )
+    else:
+        instruction = (
+            "You are a translator in a family group chat. Translate the following "
+            "Traditional Chinese message into natural, colloquial Indonesian. "
+            "Output only the translation, nothing else."
+        )
+    payload = {
+        "contents": [{"parts": [{"text": instruction + "\n\n" + text}]}],
+        "generationConfig": {"temperature": 0.2},
+    }
+    resp = requests.post(
+        GEMINI_URL,
+        params={"key": GEMINI_API_KEY},
+        json=payload,
+        timeout=20,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+
+
+def translate_google(text, to_chinese):
+    if to_chinese:
+        return GoogleTranslator(source="auto", target="zh-TW").translate(text)
+    return GoogleTranslator(source="zh-TW", target="id").translate(text)
+
+
+def translate(text):
     text = text.strip()
     if not text:
         return ""
-
+    to_chinese = not has_chinese(text)
+    flag = "\U0001F1F9\U0001F1FC" if to_chinese else "\U0001F1EE\U0001F1E9"
     try:
-        if has_chinese(text):
-            result = GoogleTranslator(source="zh-TW", target="id").translate(text)
-            flag = "🇮🇩"
-        else:
-            result = GoogleTranslator(source="auto", target="zh-TW").translate(text)
-            flag = "🇹🇼"
-        return f"{flag} {result}"
-    except Exception as e:
-        logger.exception("翻譯失敗")
+        return flag + " " + translate_gemini(text, to_chinese)
+    except Exception:
+        logger.exception("gemini failed, falling back to google translate")
+    try:
+        return flag + " " + translate_google(text, to_chinese)
+    except Exception:
+        logger.exception("google fallback also failed")
         return ""
 
 
 @app.route("/", methods=["GET"])
 def health():
-    # 給雲端 / 監控用的健康檢查頁
     return "LINE translate bot is running.", 200
 
 
@@ -83,18 +113,16 @@ def callback():
     try:
         handler.handle(body, signature)
     except InvalidSignatureError:
-        logger.warning("簽章驗證失敗，請檢查 CHANNEL_SECRET")
+        logger.warning("invalid signature")
         abort(400)
     return "OK"
 
 
 @handler.add(MessageEvent, message=TextMessageContent)
 def handle_message(event):
-    incoming = event.message.text
-    translated = translate(incoming)
+    translated = translate(event.message.text)
     if not translated:
-        return  # 翻譯失敗或空白就不回，避免洗版
-
+        return
     with ApiClient(configuration) as api_client:
         line_api = MessagingApi(api_client)
         line_api.reply_message(
