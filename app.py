@@ -65,23 +65,46 @@ def translate_gemini(text, to_chinese):
         )
     payload = {
         "contents": [{"parts": [{"text": instruction + "\n\n" + text}]}],
-        "generationConfig": {"temperature": 0.2},
+        "generationConfig": {
+            "temperature": 0.2,
+            "thinkingConfig": {"thinkingLevel": "low"},
+        },
     }
-    resp = requests.post(
-        GEMINI_URL,
-        params={"key": GEMINI_API_KEY},
-        json=payload,
-        timeout=20,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    last_error = None
+    for attempt in range(2):  # 逾時自動重試一次
+        try:
+            resp = requests.post(
+                GEMINI_URL,
+                params={"key": GEMINI_API_KEY},
+                json=payload,
+                timeout=30,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            parts = data["candidates"][0]["content"]["parts"]
+            texts = [p.get("text", "") for p in parts if p.get("text")]
+            result = "".join(texts).strip()
+            if result:
+                return result
+            raise RuntimeError("empty gemini response")
+        except Exception as e:
+            last_error = e
+            logger.warning("gemini attempt %d failed: %s", attempt + 1, e)
+    raise last_error
+
+
+GARBAGE_MARKERS = ("That's an error", "Error 500", "Please try again later")
 
 
 def translate_google(text, to_chinese):
     if to_chinese:
-        return GoogleTranslator(source="auto", target="zh-TW").translate(text)
-    return GoogleTranslator(source="zh-TW", target="id").translate(text)
+        result = GoogleTranslator(source="auto", target="zh-TW").translate(text)
+    else:
+        result = GoogleTranslator(source="zh-TW", target="id").translate(text)
+    # Google 偶爾會把自己的錯誤頁當翻譯結果吐回來,擋掉
+    if result and any(m in result for m in GARBAGE_MARKERS):
+        raise RuntimeError("google returned an error page")
+    return result
 
 
 def translate(text):
